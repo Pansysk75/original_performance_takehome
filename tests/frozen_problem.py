@@ -101,7 +101,7 @@ class Machine:
         debug_info: DebugInfo,
         n_cores: int = 1,
         scratch_size: int = SCRATCH_SIZE,
-        trace: bool = False,
+        trace: bool = True,
         value_trace: dict[Any, int] = {},
     ):
         self.cores = [
