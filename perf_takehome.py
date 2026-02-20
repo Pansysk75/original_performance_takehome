@@ -51,16 +51,189 @@ class KernelBuilder:
         return DebugInfo(scratch_map=self.scratch_debug)
 
     def build(self, slots: list[tuple[Engine, tuple]], vliw: bool = False):
-        # Simple slot packing that just uses one slot per instruction bundle
+        # instrs = []
+        # for x in slots:
+        #     if len(x) > 2:
+        #         engine = x[0]
+        #         instrs__ = x[1:]
+        #         instrs.append({engine: instrs__})
+        #     else:
+        #         engine, slot = x
+        #         instrs.append({engine: [slot]})
+        # return instrs
+
+        # Greedy instruction scheduler: maximize parallelism, respect dependencies and slot limits
+        from collections import defaultdict, deque
+
+        # 1. Build dependency graph: each slot depends on its input scratch addresses
+        # 2. Schedule slots into instructions, maximizing parallelism
+
+        SLOT_LIMITS_LOCAL = dict(SLOT_LIMITS)
+        # Track when each scratch address is last written (for dependency)
+        last_write = defaultdict(lambda: -1)
+        # Track when each scratch address is last read (for dependency)
+        last_read = defaultdict(lambda: -1)
+        # For each slot, record dependencies (indices of slots it depends on)
+        slot_deps = []
+        # For each slot, record which scratch addresses it writes
+        slot_writes = []
+        # For each slot, record which scratch addresses it reads
+        slot_reads = []
+
+        def get_writes(engine, args):
+            # Returns set of scratch addresses written by this slot
+            if engine in ("alu", "valu", "load", "store", "flow"):
+                op = args[0]
+                if engine == "alu":
+                    if op in {"+", "-", "*", "//", "cdiv", "^", "&", "|", "<<", ">>", "%", "<", "=="}:
+                        return {args[1]}
+                elif engine == "valu":
+                    # treat all valu as atomic vector op
+                    return set(args[1] + vi for vi in range(VLEN))
+                elif engine == "load":
+                    if op == "load":
+                        return {args[1]}
+                    elif op == "load_offset":
+                        # load_offset writes a single lane at dest+offset
+                        return {args[1] + args[3]}
+                    elif op == "vload":
+                        return set(args[1] + vi for vi in range(VLEN))
+                    elif op == "const":
+                        return {args[1]}
+                elif engine == "store":
+                    return set()
+                elif engine == "flow":
+                    if op in {"select", "add_imm"}:
+                        return {args[1]}
+                    elif op == "vselect":
+                        return set(args[1] + vi for vi in range(VLEN))
+                    elif op == "coreid":
+                        return {args[1]}
+                    else:
+                        return set()
+            return set()
+
+        def get_reads(engine, args):
+            # Returns set of scratch addresses read by this slot
+            if engine in ("alu", "valu", "load", "store", "flow"):
+                op = args[0]
+                if engine == "alu":
+                    if op in {"+", "-", "*", "//", "cdiv", "^", "&", "|", "<<", ">>", "%", "<", "=="}:
+                        return {args[2], args[3]}
+                elif engine == "valu":
+                    if op in {"+", "-", "*", "//", "cdiv", "^", "&", "|", "<<", ">>", "%", "<", "=="}:
+                        return set(args[2] + vi for vi in range(VLEN)) | set(args[3] + vi for vi in range(VLEN))
+                elif engine == "load":
+                    if op == "load":
+                        return {args[2]}
+                    elif op == "load_offset":
+                        # load_offset reads the lane at addr+offset
+                        return {args[2] + args[3]}
+                    elif op == "vload":
+                        # vload reads a scalar address (addr), not per-lane scratch
+                        return {args[2]}
+                    elif op == "const":
+                        return set()
+                elif engine == "store":
+                    op = args[0]
+                    if op == "store":
+                        return {args[1], args[2]}
+                    elif op == "vstore":
+                        # vstore reads a scalar address and a vector src
+                        return {args[1]} | set(args[2] + vi for vi in range(VLEN))
+                elif engine == "flow":
+                    if op == "select":
+                        return {args[2], args[3], args[4]}
+                    elif op == "add_imm":
+                        return {args[2]}
+                    elif op == "vselect":
+                        return set(args[2] + vi for vi in range(VLEN)) | set(args[3] + vi for vi in range(VLEN)) | set(args[4] + vi for vi in range(VLEN))
+                    elif op == "coreid":
+                        return set()
+                    elif op in {"halt", "pause", "trace_write"}:
+                        return set()
+                    elif op == "cond_jump":
+                        return {args[1], args[2]}
+                    elif op == "cond_jump_rel":
+                        return {args[1]}
+                    elif op == "jump":
+                        return {args[1]}
+                    elif op == "jump_indirect":
+                        return {args[1]}
+            return set()
+        # For debug slots, ignore dependencies
+
+        for idx, slot in enumerate(slots):
+            engine, args = slot[0], slot[1]
+            writes = get_writes(engine, args)
+            reads = get_reads(engine, args)
+            slot_writes.append(writes)
+            slot_reads.append(reads)
+            # Find dependencies: any slot that writes to a scratch address we read
+            deps = set()
+            for r in reads:
+                if last_write[r] != -1:
+                    deps.add(last_write[r])
+            for w in writes:
+                if last_read[w] != -1:
+                    deps.add(last_read[w])
+
+            for r in reads:
+                last_read[r] = idx
+            for w in writes:
+                last_write[w] = idx
+            
+            slot_deps.append(deps)
+
+        # Output dependencies in Graphviz format for debugging
+        # Attach slot index and engine to each node for easier debugging
+        with open("dependency_graph.dot", "w") as f:
+            f.write("digraph G {\n")
+            for i, deps in enumerate(slot_deps):
+                engine = slots[i][0]
+                f.write(f'  {i} [label="{i}: {engine}"];\n')
+                for d in deps:
+                    f.write(f"  {d} -> {i};\n")
+            f.write("}\n")
+
+        # Track which slots are ready to schedule (dependencies satisfied)
+        n = len(slots)
+        unscheduled = set(range(n))
+        ready = set(i for i in range(n) if not slot_deps[i])
+        # For each slot, track how many dependencies remain
+        dep_count = [len(slot_deps[i]) for i in range(n)]
+        # For each slot, track which slots depend on it
+        dependents = [[] for _ in range(n)]
+        for i in range(n):
+            for d in slot_deps[i]:
+                dependents[d].append(i)
+
         instrs = []
-        for x in slots:
-            if len(x) > 2:
-                engine = x[0]
-                instrs__ = x[1:]
-                instrs.append({engine: instrs__})
-            else:
-                engine, slot = x
-                instrs.append({engine: [slot]})
+        # For each engine, track how many slots are available this cycle
+        while unscheduled:
+            slots_this_instr = defaultdict(list)
+            slots_used = defaultdict(int)
+            scheduled_now = set()
+            # Try to schedule as many ready slots as possible, up to slot limits
+            for i in sorted(ready):
+                engine, args = slots[i][0], slots[i][1]
+                if slots_used[engine] < SLOT_LIMITS_LOCAL.get(engine, 1):
+                    slots_this_instr[engine].append(args)
+                    slots_used[engine] += 1
+                    scheduled_now.add(i)
+            if not scheduled_now:
+                # Deadlock (should not happen if dependencies are correct)
+                raise RuntimeError("No slots can be scheduled, possible dependency cycle or slot overuse")
+            # Remove scheduled slots from unscheduled/ready, update dependents
+            print(slots_this_instr)
+            unscheduled -= scheduled_now
+            ready -= scheduled_now
+            for i in scheduled_now:
+                for d in dependents[i]:
+                    dep_count[d] -= 1
+                    if dep_count[d] == 0:
+                        ready.add(d)
+            instrs.append(dict(slots_this_instr))
         return instrs
 
     def add(self, engine, slot):
@@ -106,7 +279,8 @@ class KernelBuilder:
         slots = []
 
         for hi, (op1, val1, op2, op3, val3) in enumerate(HASH_STAGES):
-            slots.append(("valu", (op1, vtmp1, vval_hash_addr, self.scratch_vconst(val1)), (op3, vtmp2, vval_hash_addr, self.scratch_vconst(val3))))
+            slots.append(("valu", (op1, vtmp1, vval_hash_addr, self.scratch_vconst(val1))))
+            slots.append(("valu", (op3, vtmp2, vval_hash_addr, self.scratch_vconst(val3))))
             slots.append(("valu", (op2, vval_hash_addr, vtmp1, vtmp2)))
             # slots.append(("debug", ("compare", vval_hash_addr, (round, i, "hash_stage", hi))))
 
@@ -203,6 +377,7 @@ class KernelBuilder:
         self.instrs.append({"flow": [("pause",)]})
 
 
+
     def build_kernel(
         self, forest_height: int, n_nodes: int, batch_size: int, rounds: int
     ):
@@ -210,23 +385,34 @@ class KernelBuilder:
         Like reference_kernel2 but building actual instructions.
         Scalar implementation using only scalar ALU and load/store.
         """
+        UNROLL_FACTOR = 16
+
+        print(f"Forest height: {forest_height}, n_nodes: {n_nodes}, batch_size: {batch_size}, rounds: {rounds}")
+        print(f"VLEN: {VLEN}, UNROLL_FACTOR: {UNROLL_FACTOR}, N_CORES: {N_CORES}, Scratch size: {SCRATCH_SIZE}")
+        
         tmp1 = self.alloc_scratch("tmp1")
-        # tmp2 = self.alloc_scratch("tmp2")
-        # tmp3 = self.alloc_scratch("tmp3")
-        vtmp1 = self.alloc_scratch("vtmp1", VLEN)
-        vtmp2 = self.alloc_scratch("vtmp2", VLEN)
-        vtmp3 = self.alloc_scratch("vtmp3", VLEN)
+
+        # Allocate per-unroll scratch registers as lists
+        vtmp1 = [self.alloc_scratch(f"vtmp1_{k}", VLEN) for k in range(UNROLL_FACTOR)]
+        vtmp2 = [self.alloc_scratch(f"vtmp2_{k}", VLEN) for k in range(UNROLL_FACTOR)]
+        vtmp3 = [self.alloc_scratch(f"vtmp3_{k}", VLEN) for k in range(UNROLL_FACTOR)]
+        vtmp4 = [self.alloc_scratch(f"vtmp4_{k}", VLEN) for k in range(UNROLL_FACTOR)]
+        vtmp5 = [self.alloc_scratch(f"vtmp5_{k}", VLEN) for k in range(UNROLL_FACTOR)]
+
+        tmp_vidx      = [self.alloc_scratch(f"tmp_vidx_{k}",      VLEN) for k in range(UNROLL_FACTOR)]
+        tmp_vval      = [self.alloc_scratch(f"tmp_vval_{k}",      VLEN) for k in range(UNROLL_FACTOR)]
+        tmp_vnode_val = [self.alloc_scratch(f"tmp_vnode_val_{k}", VLEN) for k in range(UNROLL_FACTOR)]
+        tmp_vaddr     = [self.alloc_scratch(f"tmp_vaddr_{k}",     VLEN) for k in range(UNROLL_FACTOR)]
+
+        indices_p = [self.alloc_scratch(f"indices_p_{k}") for k in range(UNROLL_FACTOR)]
+        values_p  = [self.alloc_scratch(f"values_p_{k}")  for k in range(UNROLL_FACTOR)]
+
         vforest_p = self.alloc_scratch("vforest_p", VLEN)
         v_n_nodes = self.alloc_scratch("v_n_nodes", VLEN)
-        # Scratch space addresses
+
         init_vars = [
-            "rounds",
-            "n_nodes",
-            "batch_size",
-            "forest_height",
-            "forest_values_p",
-            "inp_indices_p",
-            "inp_values_p",
+            "rounds", "n_nodes", "batch_size", "forest_height",
+            "forest_values_p", "inp_indices_p", "inp_values_p",
         ]
         for v in init_vars:
             self.alloc_scratch(v, 1)
@@ -234,94 +420,65 @@ class KernelBuilder:
             self.add("load", ("const", tmp1, i))
             self.add("load", ("load", self.scratch[v], tmp1))
 
-        # Broadcast forest base pointer and n_nodes into vector registers
         self.add("valu", ("vbroadcast", vforest_p, self.scratch["forest_values_p"]))
         self.add("valu", ("vbroadcast", v_n_nodes, self.scratch["n_nodes"]))
 
-        zero_const = self.scratch_const(0)
-        one_const = self.scratch_const(1)
-        two_const = self.scratch_const(2)
+        zero_const     = self.scratch_const(0)
+        one_const      = self.scratch_const(1)
+        two_const      = self.scratch_const(2)
         vl_stride_const = self.scratch_const(VLEN)
 
         vzero_const = self.scratch_vconst(0)
-        vone_const = self.scratch_vconst(1)
-        vtwo_const = self.scratch_vconst(2)
+        vone_const  = self.scratch_vconst(1)
+        vtwo_const  = self.scratch_vconst(2)
 
-        # Pause instructions are matched up with yield statements in the reference
-        # kernel to let you debug at intermediate steps. The testing harness in this
-        # file requires these match up to the reference kernel's yields, but the
-        # submission harness ignores them.
         self.add("flow", ("pause",))
-        # Any debug engine instruction is ignored by the submission simulator
         self.add("debug", ("comment", "Starting loop"))
 
-        body = []  # array of slots
+        body = []
 
-        # Scalar scratch registers
-        tmp_idx = self.alloc_scratch("tmp_idx")
-        tmp_val = self.alloc_scratch("tmp_val")
-        tmp_node_val = self.alloc_scratch("tmp_node_val")
-        tmp_addr = self.alloc_scratch("tmp_addr")
-
-        # Vector registers
-        tmp_vidx = self.alloc_scratch("tmp_vidx", VLEN)
-        tmp_vval = self.alloc_scratch("tmp_vval", VLEN)
-        tmp_vnode_val = self.alloc_scratch("tmp_vnode_val", VLEN)
-        tmp_vaddr = self.alloc_scratch("tmp_vaddr", VLEN)
-
-        # Registers that persist
-        indices_p = self.alloc_scratch("indices_p")
-        values_p = self.alloc_scratch("values_p")
-        
         print(f"VLEN = {VLEN}")
         print(f"batch_size = {batch_size}")
-        print(f"iterations = {batch_size//VLEN}")
-
+        print(f"iterations = {batch_size // VLEN}")
 
         assert batch_size % VLEN == 0, "Batch size must be a multiple of VLEN for vectorized kernel"
-        
+
 
         for round in range(rounds):
-            body.append(("alu", ("+", indices_p, self.scratch["inp_indices_p"], zero_const), ("+", values_p, self.scratch["inp_values_p"], zero_const)))
-            
-            for loop_i in range(batch_size // VLEN):
-                # # idx = mem[inp_indices_p + i]
-                # # val = mem[inp_values_p + i]
-                i = loop_i * VLEN
-                body.append(("load", ("vload", tmp_vidx, indices_p),  ("vload", tmp_vval, values_p)))
+            for loop_i in range(0, batch_size, VLEN * UNROLL_FACTOR):
+                for k in range(UNROLL_FACTOR):
+                    i = loop_i + k * VLEN
+                    i_const = self.scratch_const(i)
 
-                # # node_val = mem[forest_values_p + idx]
-                body.append(("valu", ("+", tmp_vaddr, vforest_p, tmp_vidx)))
-                
-                # Emulate gather: load each lane using load_offset into tmp_vnode_val
-                for j in range(0, VLEN, 2):
-                    body.append(("load", ("load_offset", tmp_vnode_val, tmp_vaddr, j), ("load_offset", tmp_vnode_val, tmp_vaddr, j+1)))
+                    body.append(("alu", ("+", indices_p[k], self.scratch["inp_indices_p"], i_const)))
+                    body.append(("alu", ("+", values_p[k],  self.scratch["inp_values_p"],  i_const)))
+                    body.append(("load", ("vload", tmp_vidx[k], indices_p[k])))
+                    body.append(("load", ("vload", tmp_vval[k], values_p[k])))
 
-                # # val = myhash(val ^ node_val)
-                body.append(("valu", ("^", tmp_vval, tmp_vval, tmp_vnode_val)))
-                body.extend(self.build_hash(tmp_vval, vtmp1, vtmp2, round, i))
+                    body.append(("valu", ("+", tmp_vaddr[k], vforest_p, tmp_vidx[k])))
 
-                # # idx = 2*idx + (1 if val % 2 == 0 else 2)
-                body.append(("valu", ("%", vtmp1, tmp_vval, vtwo_const), ("*", tmp_vidx, tmp_vidx, vtwo_const)))
-                body.append(("valu", ("==", vtmp1, vtmp1, vzero_const)))
-                body.append(("flow", ("vselect", vtmp3, vtmp1, vone_const, vtwo_const)))
-                body.append(("valu", ("+", tmp_vidx, tmp_vidx, vtmp3)))
+                    for j in range(VLEN):
+                        body.append(("load", ("load_offset", tmp_vnode_val[k], tmp_vaddr[k], j)))
 
 
-                # # idx = 0 if idx >= n_nodes else idx
-                body.append(("valu", ("<", vtmp1, tmp_vidx, v_n_nodes)))
-                body.append(("flow", ("vselect", tmp_vidx, vtmp1, tmp_vidx, vzero_const)))
+                    body.append(("valu", ("^", tmp_vval[k], tmp_vval[k], tmp_vnode_val[k])))
+                    body.extend(self.build_hash(tmp_vval[k], vtmp4[k], vtmp5[k], round, i))
 
-                # # mem[inp_indices_p + i] = idx
-                # # mem[inp_values_p + i] = val
-                body.append(("store", ("vstore", indices_p, tmp_vidx), ("vstore", values_p, tmp_vval)))
+                    # idx = 2*idx + (1 if val % 2 == 0 else 2)
+                    body.append(("valu", ("%",  vtmp1[k], tmp_vval[k], vtwo_const)))
+                    body.append(("valu", ("==", vtmp1[k], vtmp1[k], vzero_const)))
+                    body.append(("flow", ("vselect", vtmp3[k], vtmp1[k], vone_const, vtwo_const)))
+                    body.append(("valu", ("*", tmp_vidx[k], tmp_vidx[k], vtwo_const)))
+                    body.append(("valu", ("+", tmp_vidx[k], tmp_vidx[k], vtmp3[k])))
 
-                # Increment base pointers for next iteration
-                body.append(("alu", ("+", indices_p, indices_p, vl_stride_const), ("+", values_p, values_p, vl_stride_const)))
+                    body.append(("valu", ("<", vtmp1[k], tmp_vidx[k], v_n_nodes)))
+                    body.append(("flow", ("vselect", tmp_vidx[k], vtmp1[k], tmp_vidx[k], vzero_const)))
+
+                    body.append(("store", ("vstore", indices_p[k], tmp_vidx[k])))
+                    body.append(("store", ("vstore", values_p[k],  tmp_vval[k])))
 
         body_instrs = self.build(body)
         self.instrs.extend(body_instrs)
-        # Required to match with the yield in reference_kernel2
         self.instrs.append({"flow": [("pause",)]})
 
 BASELINE = 147734
